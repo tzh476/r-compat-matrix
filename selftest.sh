@@ -27,6 +27,20 @@ noR="$(RCM_FORCE_NO_R=1 bash "$run" "$tmp/ok.yaml" 2>&1)"
 check "no-R run reports zero PASS cells"   '! printf "%s" "$noR" | grep -qE "=> PASS"'
 check "no-R run marks cells UNAVAILABLE"   'printf "%s" "$noR" | grep -q "UNAVAILABLE"'
 
+# Same invariant in CI single-cell mode: even when the cell matches the host OS,
+# no R means an honest FAIL (never PASS) and a nonzero exit.
+case "$(uname -s)" in
+  Linux) host_os=ubuntu-latest ;;
+  Darwin) host_os=macos-latest ;;
+  CYGWIN*|MINGW*|MSYS*) host_os=windows-latest ;;
+  *) host_os=ubuntu-latest ;;
+esac
+scNoR="$(RCM_FORCE_NO_R=1 RCM_CELL_R=4.2 RCM_CELL_OS=$host_os bash "$run" "$tmp/ok.yaml" 2>&1)"; rc_sc=$?
+check "single-cell no-R never PASS"        '! printf "%s" "$scNoR" | grep -qE "=> PASS"'
+check "single-cell no-R exits nonzero"     '[ "$rc_sc" != 0 ]'
+# The smoke test (tools) is only ever claimed when R actually ran it.
+check "no-R output never claims smoke ran" '! printf "%s" "$noR$scNoR" | grep -q "smoke="'
+
 # Enforcement counterexamples (the manifest cannot be silently malformed).
 cat > "$tmp/no_rv.yaml" <<'Y'
 package: x

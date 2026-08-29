@@ -8,7 +8,8 @@
 #   SKIP         cell is for a different OS than the host (local enumerate mode only)
 #   UNAVAILABLE  the required R/OS is not present here, so NO success claim is made
 # Invariant: the runner never prints PASS unless Rscript actually ran and returned 0.
-# Set RCM_FORCE_NO_R=1 for a dry-run enumerate of the declared matrix without invoking R.
+# Set RCM_FORCE_NO_R=1 to pretend R is absent (dry-run enumerate locally; in CI
+# single-cell mode it forces an honest FAIL, never a PASS).
 set -uo pipefail
 
 MANIFEST="${1:-compat-manifest.yaml}"
@@ -64,15 +65,30 @@ cur_os="$(norm_os)"
 echo "local: os=$cur_os R=$([ "$have_r" = 1 ] && echo "$cur_r" || echo none)"
 
 # A real check, run only when the required R is actually present.
-real_check() {  # returns 0 pass / 1 fail; echoes an annotation on the package
+# Worked example (prototype scale): besides the base-R sanity assertion, each cell
+# runs a real package smoke test against `tools` (a base-priority package that
+# ships with every R installation, so the matrix is not subject to CRAN install
+# flakiness): load it with library(), call real functions, assert exact results.
+real_check() {  # returns 0 pass / 1 fail; echoes an annotation naming what ran
+  local ann
   Rscript -e 'stopifnot(identical(1L+1L, 2L)); invisible(sessionInfo())' >/dev/null 2>&1 || return 1
+  if Rscript -e "library('tools'); stopifnot('tools' %in% loadedNamespaces()); stopifnot(identical(file_ext('pkg_1.0.tar.gz'), 'gz')); stopifnot(identical(file_path_sans_ext('pkg_1.0.tar.gz'), 'pkg_1.0.tar'))" >/dev/null 2>&1; then
+    ann="smoke=tools"
+  else
+    echo "smoke=tools failed"
+    return 1
+  fi
   if [ -n "$pkg" ]; then
+    # Informational only: this prototype does NOT install $pkg or its deps from
+    # CRAN (that is the funded harness work); we only probe whether it happens
+    # to be present. This probe never contributes to a PASS on its own.
     if Rscript -e "quit(status = if (requireNamespace('$pkg', quietly=TRUE)) 0L else 9L)" >/dev/null 2>&1; then
-      echo "pkg-loads"
+      ann="$ann; $pkg=loads"
     else
-      echo "pkg-absent"   # informational: this prototype does not install deps; the funded harness will
+      ann="$ann; $pkg=not-installed"
     fi
   fi
+  echo "$ann"
   return 0
 }
 
@@ -82,7 +98,7 @@ status_cell() {  # $1 r  $2 os -> prints STATUS[ (annotation)]
   if [ "$have_r" != 1 ]; then echo "UNAVAILABLE(no-R-here)"; return; fi
   if [ "$r" != "$cur_r" ]; then echo "UNAVAILABLE(have-R=$cur_r)"; return; fi
   ann=$(real_check); rc=$?
-  if [ "$rc" = 0 ]; then echo "PASS${ann:+ ($ann)}"; else echo "FAIL"; fi
+  if [ "$rc" = 0 ]; then echo "PASS${ann:+ ($ann)}"; else echo "FAIL${ann:+ ($ann)}"; fi
 }
 
 pass=0; fail=0; skip=0; unav=0
@@ -95,11 +111,11 @@ if [ -n "${RCM_CELL_R:-}" ] && [ -n "${RCM_CELL_OS:-}" ]; then
   echo "$osl" | grep -qx "$RCM_CELL_OS" || die "CI cell os=$RCM_CELL_OS not in declared matrix" 4
   if [ "$RCM_CELL_OS" != "$cur_os" ]; then
     st="FAIL(host-os=$cur_os != $RCM_CELL_OS)"
-  elif ! command -v Rscript >/dev/null 2>&1; then
-    st="FAIL(no-R: setup-r did not provide Rscript)"
+  elif [ "$have_r" != 1 ]; then
+    st="FAIL(no-R: Rscript unavailable in this cell)"
   else
     ann=$(real_check); rc=$?
-    if [ "$rc" = 0 ]; then st="PASS${ann:+ ($ann)}"; else st="FAIL(R-check)"; fi
+    if [ "$rc" = 0 ]; then st="PASS${ann:+ ($ann)}"; else st="FAIL(R-check${ann:+: $ann})"; fi
   fi
   printf 'cell R=%s os=%s (host R=%s) => %s\n' "$RCM_CELL_R" "$RCM_CELL_OS" "${cur_r:-unknown}" "$st"
   case "$st" in PASS*) pass=1;; *) fail=1;; esac
