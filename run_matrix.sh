@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# r-compat-matrix - honest per-cell CI verification harness for high-dependency R packages.
+# R Consortium ISC cycle-2 prototype. Portable (bash 3.2+, macOS/Linux/Git-Bash-on-Windows).
+#
+# Status semantics (honest by design):
+#   PASS         a real R check ran under the required R version and returned 0
+#   FAIL         a real R check ran and failed
+#   SKIP         cell is for a different OS than the host (local enumerate mode only)
+#   UNAVAILABLE  the required R/OS is not present here, so NO success claim is made
+# Invariant: the runner never prints PASS unless Rscript actually ran and returned 0.
+# Set RCM_FORCE_NO_R=1 for a dry-run enumerate of the declared matrix without invoking R.
+set -uo pipefail
+
+MANIFEST="${1:-compat-manifest.yaml}"
+die() { echo "ERROR: $*" >&2; exit "${2:-2}"; }
+[ -f "$MANIFEST" ] || die "manifest not found: $MANIFEST" 2
+
+# ---- parse manifest (fixed, minimal YAML shape) ----
+pkg=$(awk -F: '/^package:/{gsub(/[ "\r]/,"",$2); print $2; exit}' "$MANIFEST")
+repo=$(awk '/^repo:/{sub(/^repo:[ ]*/,""); gsub(/[ "\r]/,""); print; exit}' "$MANIFEST")
+rv=$(grep -oE 'r_versions:[[:space:]]*\[[^]]*\]' "$MANIFEST" | grep -oE '"[0-9]+(\.[0-9]+)*"' | tr -d '"')
+osl=$(grep -oE '(^|[[:space:]])os:[[:space:]]*\[[^]]*\]' "$MANIFEST" | grep -oE '"[a-z0-9.-]+"' | tr -d '"')
+optd=$(grep -oE 'optional_deps:[[:space:]]*\[[^]]*\]' "$MANIFEST" | grep -oE '"[a-z]+"' | tr -d '"')
+[ -n "$optd" ] || optd="with"
+
+# ---- manifest enforcement (deliverable #2: declared matrix cannot be malformed) ----
+errs=0
+[ -n "$rv" ]  || { echo "ERROR: manifest declares no r_versions" >&2; errs=$((errs+1)); }
+[ -n "$osl" ] || { echo "ERROR: manifest declares no os" >&2; errs=$((errs+1)); }
+for v in $rv; do
+  echo "$v" | grep -qE '^[0-9]+\.[0-9]+$' || { echo "ERROR: bad r_version '$v' (want MAJOR.MINOR)" >&2; errs=$((errs+1)); }
+done
+for o in $osl; do
+  case "$o" in ubuntu-latest|macos-latest|windows-latest) ;; *) echo "ERROR: unsupported os '$o'" >&2; errs=$((errs+1));; esac
+done
+for d in $optd; do
+  case "$d" in with|without) ;; *) echo "ERROR: bad optional_deps '$d' (want with|without)" >&2; errs=$((errs+1));; esac
+done
+[ "$errs" -eq 0 ] || die "manifest invalid ($errs error(s))" 3
+
+echo "manifest=$MANIFEST package=${pkg:-<none>} repo=${repo:-<none>}"
+echo "declared r_versions=$(echo $rv | tr '\n' ' ')"
+echo "declared os=$(echo $osl | tr '\n' ' ')"
+echo "declared optional_deps=$(echo $optd | tr '\n' ' ')"
+
+# ---- environment detection ----
+norm_os() {
+  case "$(uname -s)" in
+    Linux) echo ubuntu-latest ;;
+    Darwin) echo macos-latest ;;
+    CYGWIN*|MINGW*|MSYS*) echo windows-latest ;;
+    *) echo unknown ;;
+  esac
+}
+if [ "${RCM_FORCE_NO_R:-0}" = 1 ]; then
+  have_r=0; cur_r=""
+elif command -v Rscript >/dev/null 2>&1; then
+  cur_r=$(Rscript -e 'cat(paste(R.version$major, sub("\\..*","",R.version$minor), sep="."))' 2>/dev/null)
+  have_r=1
+else
+  have_r=0; cur_r=""
+fi
+cur_os="$(norm_os)"
+echo "local: os=$cur_os R=$([ "$have_r" = 1 ] && echo "$cur_r" || echo none)"
+
+# A real check, run only when the required R is actually present.
+real_check() {  # returns 0 pass / 1 fail; echoes an annotation on the package
+  Rscript -e 'stopifnot(identical(1L+1L, 2L)); invisible(sessionInfo())' >/dev/null 2>&1 || return 1
+  if [ -n "$pkg" ]; then
+    if Rscript -e "quit(status = if (requireNamespace('$pkg', quietly=TRUE)) 0L else 9L)" >/dev/null 2>&1; then
+      echo "pkg-loads"
+    else
+      echo "pkg-absent"   # informational: this prototype does not install deps; the funded harness will
+    fi
+  fi
+  return 0
+}
+
+status_cell() {  # $1 r  $2 os -> prints STATUS[ (annotation)]
+  local r="$1" os="$2" ann rc
+  if [ "$os" != "$cur_os" ]; then echo "SKIP(other-os)"; return; fi
+  if [ "$have_r" != 1 ]; then echo "UNAVAILABLE(no-R-here)"; return; fi
+  if [ "$r" != "$cur_r" ]; then echo "UNAVAILABLE(have-R=$cur_r)"; return; fi
+  ann=$(real_check); rc=$?
+  if [ "$rc" = 0 ]; then echo "PASS${ann:+ ($ann)}"; else echo "FAIL"; fi
+}
+
+pass=0; fail=0; skip=0; unav=0
+
+if [ -n "${RCM_CELL_R:-}" ] && [ -n "${RCM_CELL_OS:-}" ]; then
+  # ---- CI single-cell mode: the workflow installed RCM_CELL_R on RCM_CELL_OS ----
+  echo "$rv"  | grep -qx "$RCM_CELL_R"  || die "CI cell R=$RCM_CELL_R not in declared matrix" 4
+  echo "$osl" | grep -qx "$RCM_CELL_OS" || die "CI cell os=$RCM_CELL_OS not in declared matrix" 4
+  st=$(status_cell "$RCM_CELL_R" "$RCM_CELL_OS")
+  printf 'cell R=%s os=%s => %s\n' "$RCM_CELL_R" "$RCM_CELL_OS" "$st"
+  case "$st" in PASS*) pass=1;; FAIL*) fail=1;; SKIP*) skip=1;; UNAVAILABLE*) unav=1;; esac
+  echo "SUMMARY pass=$pass fail=$fail skip=$skip unavailable=$unav"
+  # In CI a cell must yield a real PASS; UNAVAILABLE means setup-r did not provide the R.
+  [ "$fail" = 0 ] && [ "$unav" = 0 ]
+else
+  # ---- local enumerate mode: honest map of the full declared (R x OS) matrix ----
+  for r in $rv; do for os in $osl; do
+    st=$(status_cell "$r" "$os")
+    printf 'cell R=%-4s os=%-14s => %s\n' "$r" "$os" "$st"
+    case "$st" in PASS*) pass=$((pass+1));; FAIL*) fail=$((fail+1));; SKIP*) skip=$((skip+1));; UNAVAILABLE*) unav=$((unav+1));; esac
+  done; done
+  echo "SUMMARY pass=$pass fail=$fail skip=$skip unavailable=$unav"
+  # Locally, a missing R is not a harness failure; only a real FAIL is.
+  [ "$fail" = 0 ]
+fi

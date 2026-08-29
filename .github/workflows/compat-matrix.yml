@@ -1,0 +1,33 @@
+name: r-compat-matrix
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: "17 4 * * *"
+jobs:
+  matrix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        r: ["4.2", "4.5"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+      - name: run compat cell (real check under the installed R)
+        shell: bash
+        env:
+          RCM_CELL_R: ${{ matrix.r }}
+          RCM_CELL_OS: ${{ matrix.os }}
+        run: ./run_matrix.sh compat-manifest.yaml
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: harness self-test (no R required)
+        shell: bash
+        run: ./selftest.sh

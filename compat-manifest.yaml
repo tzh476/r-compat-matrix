@@ -1,0 +1,6 @@
+package: dplyr
+repo: tidyverse/dplyr
+matrix:
+  r_versions: ["4.2","4.5"]
+  os: ["ubuntu-latest","macos-latest","windows-latest"]
+  optional_deps: ["with","without"]
