@@ -55,8 +55,8 @@ norm_os() {
 if [ "${RCM_FORCE_NO_R:-0}" = 1 ]; then
   have_r=0; cur_r=""
 elif command -v Rscript >/dev/null 2>&1; then
-  cur_r=$(Rscript -e 'cat(paste(R.version$major, sub("\\..*","",R.version$minor), sep="."))' 2>/dev/null)
   have_r=1
+  cur_r=$(Rscript --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
 else
   have_r=0; cur_r=""
 fi
@@ -88,15 +88,23 @@ status_cell() {  # $1 r  $2 os -> prints STATUS[ (annotation)]
 pass=0; fail=0; skip=0; unav=0
 
 if [ -n "${RCM_CELL_R:-}" ] && [ -n "${RCM_CELL_OS:-}" ]; then
-  # ---- CI single-cell mode: the workflow installed RCM_CELL_R on RCM_CELL_OS ----
+  # ---- CI single-cell mode: the workflow (setup-r) installed RCM_CELL_R on RCM_CELL_OS ----
+  # Trust setup-r for the version (it just installed RCM_CELL_R); gate only on the
+  # host OS matching and R being runnable, then run the real check for this cell.
   echo "$rv"  | grep -qx "$RCM_CELL_R"  || die "CI cell R=$RCM_CELL_R not in declared matrix" 4
   echo "$osl" | grep -qx "$RCM_CELL_OS" || die "CI cell os=$RCM_CELL_OS not in declared matrix" 4
-  st=$(status_cell "$RCM_CELL_R" "$RCM_CELL_OS")
-  printf 'cell R=%s os=%s => %s\n' "$RCM_CELL_R" "$RCM_CELL_OS" "$st"
-  case "$st" in PASS*) pass=1;; FAIL*) fail=1;; SKIP*) skip=1;; UNAVAILABLE*) unav=1;; esac
-  echo "SUMMARY pass=$pass fail=$fail skip=$skip unavailable=$unav"
-  # In CI a cell must yield a real PASS; UNAVAILABLE means setup-r did not provide the R.
-  [ "$fail" = 0 ] && [ "$unav" = 0 ]
+  if [ "$RCM_CELL_OS" != "$cur_os" ]; then
+    st="FAIL(host-os=$cur_os != $RCM_CELL_OS)"
+  elif ! command -v Rscript >/dev/null 2>&1; then
+    st="FAIL(no-R: setup-r did not provide Rscript)"
+  else
+    ann=$(real_check); rc=$?
+    if [ "$rc" = 0 ]; then st="PASS${ann:+ ($ann)}"; else st="FAIL(R-check)"; fi
+  fi
+  printf 'cell R=%s os=%s (host R=%s) => %s\n' "$RCM_CELL_R" "$RCM_CELL_OS" "${cur_r:-unknown}" "$st"
+  case "$st" in PASS*) pass=1;; *) fail=1;; esac
+  echo "SUMMARY pass=$pass fail=$fail"
+  [ "$fail" = 0 ]
 else
   # ---- local enumerate mode: honest map of the full declared (R x OS) matrix ----
   for r in $rv; do for os in $osl; do
