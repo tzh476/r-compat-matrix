@@ -41,6 +41,42 @@ check "single-cell no-R exits nonzero"     '[ "$rc_sc" != 0 ]'
 # The smoke test (tools) is only ever claimed when R actually ran it.
 check "no-R output never claims smoke ran" '! printf "%s" "$noR$scNoR" | grep -q "smoke="'
 
+# ---- POSITIVE CONTROLS ----------------------------------------------------
+# The checks above are all negative (no R => never PASS). On a host without R
+# they still pass if real_check were gutted to return 0 without ever invoking
+# Rscript -- i.e. they cannot distinguish "honest" from "claims nothing". These
+# two controls close that gap by putting a fake Rscript on PATH: the PASS branch
+# must actually be reachable, and it must be driven by the R probe's exit status.
+mkdir -p "$tmp/binpass" "$tmp/binfail"
+cat > "$tmp/binpass/Rscript" <<'EOF'
+#!/usr/bin/env bash
+case "${*}" in
+  *--version*) echo "R scripting front-end version 4.2.0 (2022-04-22)"; exit 0 ;;
+  *requireNamespace*) exit 9 ;;
+  *) exit 0 ;;
+esac
+EOF
+cat > "$tmp/binfail/Rscript" <<'EOF'
+#!/usr/bin/env bash
+case "${*}" in
+  *--version*) echo "R scripting front-end version 4.2.0 (2022-04-22)"; exit 0 ;;
+  *requireNamespace*) exit 9 ;;
+  *loadedNamespaces*) exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$tmp/binpass/Rscript" "$tmp/binfail/Rscript"
+
+okR="$(PATH="$tmp/binpass:$PATH" RCM_CELL_R=4.2 RCM_CELL_OS=$host_os bash "$run" "$tmp/ok.yaml" 2>&1)"; rc_okR=$?
+check "healthy R reaches PASS (control)"   'printf "%s" "$okR" | grep -qE "=> PASS"'
+check "healthy R exits zero (control)"     '[ "$rc_okR" = 0 ]'
+check "PASS is annotated smoke=tools"      'printf "%s" "$okR" | grep -q "smoke=tools"'
+
+badR="$(PATH="$tmp/binfail:$PATH" RCM_CELL_R=4.2 RCM_CELL_OS=$host_os bash "$run" "$tmp/ok.yaml" 2>&1)"; rc_badR=$?
+check "failing R check yields FAIL"        'printf "%s" "$badR" | grep -qE "=> FAIL"'
+check "failing R check exits nonzero"      '[ "$rc_badR" != 0 ]'
+check "failing R check never says PASS"    '! printf "%s" "$badR" | grep -qE "=> PASS"'
+
 # Enforcement counterexamples (the manifest cannot be silently malformed).
 cat > "$tmp/no_rv.yaml" <<'Y'
 package: x
